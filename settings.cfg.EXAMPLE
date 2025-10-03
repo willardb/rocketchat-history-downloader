@@ -3,8 +3,20 @@ history_output_dir = ./history-files/
 history_statefile = rocketchat-history-statefile.pkl
 
 [rc-api]
+# Authentication: Provide EITHER (user_id + auth_token) OR (user + pass)
+# Token-based authentication (preferred):
+# user_id = your_user_id_here
+# auth_token = your_auth_token_here
+
+# Username/password authentication:
 user = username_goes_here
 pass = pwd_goes_here
+
 server = https://demo.rocket.chat
 max_msg_count_per_day = 99999
 pause_seconds = 1
+
+[logging]
+# Log level for console output: DEBUG, INFO, WARNING, ERROR, CRITICAL
+# File logging is always DEBUG. Default: INFO
+level = INFO

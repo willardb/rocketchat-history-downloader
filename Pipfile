@@ -5,3 +5,6 @@ name = "pypi"
 
 [packages]
 rocketchat-api = "*"
+
+[dev-packages]
+pytest = "*"
