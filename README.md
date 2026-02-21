@@ -24,7 +24,7 @@ A Python tool to export and download Rocket.Chat message history. Downloads raw 
 1. **Clone the repository:**
 
    ```bash
-   git clone https://github.com/willardb/rocketchat-history-downloader.git
+   git clone https://github.com/xEtherealx/rocketchat-history-downloader.git
    cd rocketchat-history-downloader
    ```
 

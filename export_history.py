@@ -38,7 +38,7 @@ import argparse
 import configparser
 import re
 from time import sleep
-from typing import Dict, Any, Optional
+from typing import Any, Dict, NoReturn, Optional, Tuple
 from rocketchat_API.rocketchat import RocketChat
 
 
@@ -53,6 +53,29 @@ NULL_DATE = datetime.datetime(1, 1, 1, 0, 0, 0, 0)
 MAX_RETRIES = 5
 BASE_RETRY_DELAY = 2
 MAX_RETRY_DELAY = 300
+
+
+class _HistoryResponse:
+    """Wrapper for history API results (supports both response objects and generators)."""
+
+    def __init__(self, data: Dict[str, Any]) -> None:
+        self._data = data
+
+    def json(self) -> Dict[str, Any]:
+        return self._data
+
+    @property
+    def text(self) -> str:
+        return json.dumps(self._data)
+
+
+def _wrap_history_result(result: Any) -> Any:
+    """Return a response-like object with .json() and .text. Handles generator from newer rocketchat_API."""
+    if hasattr(result, "json") and callable(result.json):
+        return result
+    # Generator or list of messages from rocketchat_API
+    messages = list(result) if hasattr(result, "__iter__") and not isinstance(result, (dict, str)) else result
+    return _HistoryResponse({"success": True, "messages": messages})
 
 
 class RateLimitError(Exception):
@@ -70,7 +93,7 @@ class ExportError(Exception):
 class Config:
     """Configuration container"""
 
-    def __init__(self, config_file: str):
+    def __init__(self, config_file: str) -> None:
         self.config = configparser.ConfigParser()
         self.config.read(config_file)
 
@@ -139,7 +162,7 @@ class StateManager:
         self.state_file = state_file
         self.logger = logger
         self.readonly = readonly
-        self.room_state: Dict[str, Any] = {}
+        self.room_state = {}
 
     def load(self) -> Dict[str, Any]:
         """Load state from file or create new state if file doesn't exist"""
@@ -150,7 +173,7 @@ class StateManager:
 
         return self.room_state
 
-    def _load_existing_state(self):
+    def _load_existing_state(self) -> None:
         """Load and validate existing state file"""
         self.logger.info("Loading state from %s", self.state_file)
 
@@ -168,12 +191,12 @@ class StateManager:
         if schema_version < VERSION:
             self._upgrade_schema(schema_version)
 
-    def _create_new_state(self):
+    def _create_new_state(self) -> None:
         """Create new empty state"""
         self.logger.info("Creating new state file")
         self.room_state = {"_meta": {"schema_version": VERSION}}
 
-    def save(self):
+    def save(self) -> None:
         """Save state to file (unless in readonly mode)"""
         if self.readonly:
             self.logger.debug("Readonly mode: skipping state save")
@@ -182,7 +205,7 @@ class StateManager:
         with open(self.state_file, "wb") as sf:
             pickle.dump(self.room_state, sf)
 
-    def _upgrade_schema(self, old_schema_version: float):
+    def _upgrade_schema(self, old_schema_version: float) -> None:
         """Modify the data in the saved state file as needed for new versions"""
         cur_schema_version = old_schema_version
         self.logger.info(
@@ -204,7 +227,7 @@ class StateManager:
             cur_schema_version = self.room_state["_meta"]["schema_version"]
             self.logger.debug("\n%s", pprint.pformat(self.room_state))
 
-    def assemble_state(self, room_json: Dict[str, Any], room_type: str):
+    def assemble_state(self, room_json: Dict[str, Any], room_type: str) -> None:
         """Build the state_array that tracks what needs to be saved"""
         for channel in room_json.get(room_type, []):
             if channel["_id"] not in self.room_state:
@@ -229,13 +252,16 @@ class StateManager:
 class RocketChatExporter:
     """Main exporter class"""
 
-    def __init__(self, config: Config, logger: logging.Logger):
+    rocket: Optional[RocketChat] = None
+    state_manager: Optional['StateManager'] = None
+    polite_pause: int
+
+    def __init__(self, config: Config, logger: logging.Logger) -> None:
         self.config = config
         self.logger = logger
-        self.rocket: Optional[RocketChat] = None
         self.polite_pause = config.polite_pause
 
-    def connect(self):
+    def connect(self) -> None:
         """Initialize and verify RocketChat API connection"""
         self.logger.info("Connecting to Rocket.Chat server: %s", self.config.server)
 
@@ -264,14 +290,12 @@ class RocketChatExporter:
             )
 
         me = self.rocket.me()
-        if me.status_code == 200:
+        if me['success'] == True:
             self.logger.info("Successfully connected")
-        else:
-            self.logger.warning("Connection returned status code: %s", me.status_code)
 
         sleep(self.polite_pause)
 
-    def fetch_rooms(self, state_manager: StateManager):
+    def fetch_rooms(self, state_manager: StateManager) -> None:
         """Fetch all rooms and update state with room metadata"""
         self.logger.info("Fetching room list from server")
 
@@ -284,14 +308,14 @@ class RocketChatExporter:
 
     def _fetch_and_assemble_room_type(
         self, state_manager: StateManager, room_type: str
-    ):
+    ) -> None:
         """Fetch rooms of a specific type and add to state"""
         if room_type == "channels":
-            rooms_json = self.rocket.channels_list_joined().json()
+            rooms_json = {"channels": list(self.rocket.channels_list_joined())}
         elif room_type == "ims":
-            rooms_json = self.rocket.im_list().json()
+            rooms_json = {"ims": list(self.rocket.dm_list())}
         elif room_type == "groups":
-            rooms_json = self.rocket.groups_list().json()
+            rooms_json = {"groups": list(self.rocket.groups_list())}
         else:
             raise ValueError(f"Unknown room type: {room_type}")
 
@@ -304,7 +328,7 @@ class RocketChatExporter:
         channel_type: str,
         t_oldest: datetime.datetime,
         t_latest: datetime.datetime,
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """Fetch history with exponential backoff retry logic"""
         retry_count = 0
 
@@ -351,7 +375,7 @@ class RocketChatExporter:
         channel_type: str,
         t_oldest: datetime.datetime,
         t_latest: datetime.datetime,
-    ):
+    ) -> Any:
         """Call the appropriate history API based on channel type"""
         api_params = {
             "count": self.config.count_max,
@@ -361,15 +385,18 @@ class RocketChatExporter:
         }
 
         if channel_type == "channels":
-            return self.rocket.channels_history(channel_id, **api_params)
+            result = self.rocket.channels_history(channel_id, **api_params)
         elif channel_type == "ims":
-            return self.rocket.im_history(channel_id, **api_params)
+            result = self.rocket.dm_history(channel_id, **api_params)
         elif channel_type == "groups":
-            return self.rocket.groups_history(channel_id, **api_params)
+            result = self.rocket.groups_history(channel_id, **api_params)
         else:
             raise ExportError(f"Unknown channel type: {channel_type}")
+        return _wrap_history_result(result)
 
-    def _handle_api_error(self, history_data: Dict[str, Any], retry_count: int):
+    def _handle_api_error(
+        self, history_data: Dict[str, Any], retry_count: int
+    ) -> None:
         """Handle API errors with appropriate retry logic"""
         error_text = history_data.get("error", "Unknown error")
         self.logger.error("API error: %s", error_text)
@@ -379,7 +406,7 @@ class RocketChatExporter:
         else:
             raise ExportError(f"Unhandled API error: {error_text}")
 
-    def _handle_rate_limit_error(self, error_text: str):
+    def _handle_rate_limit_error(self, error_text: str) -> NoReturn:
         """Handle rate limit errors with appropriate wait time"""
         seconds_search = re.search(
             r"must wait (\d+) seconds", error_text, re.IGNORECASE
@@ -405,7 +432,7 @@ class RocketChatExporter:
         channel_data: Dict[str, Any],
         start_time: Optional[datetime.datetime],
         end_time: datetime.datetime,
-    ):
+    ) -> datetime.datetime:
         """Export messages for a single room, day by day.
         State is saved after each day to enable resumption on interruption.
         """
@@ -433,7 +460,7 @@ class RocketChatExporter:
         channel_data: Dict[str, Any],
         start_time: Optional[datetime.datetime],
         end_time: datetime.datetime,
-    ):
+    ) -> None:
         """Log the start of room export with key details"""
         self.logger.info("------------------------")
         self.logger.info("Processing room: %s (%s)", channel_data["name"], channel_id)
@@ -445,7 +472,7 @@ class RocketChatExporter:
         t_oldest: datetime.datetime,
         end_time: datetime.datetime,
         last_message: datetime.datetime,
-    ):
+    ) -> None:
         """Log the actual range of messages to be exported"""
         if (t_oldest < end_time) and (t_oldest < last_message):
             self.logger.info("Exporting messages in time range: %s to %s", t_oldest, end_time)
@@ -460,7 +487,7 @@ class RocketChatExporter:
         channel_data: Dict[str, Any],
         t_oldest: datetime.datetime,
         t_latest: datetime.datetime,
-    ):
+    ) -> None:
         """Export messages for a single day"""
         self.logger.info("Processing day: %s", t_oldest.date())
 
@@ -481,9 +508,9 @@ class RocketChatExporter:
         elif num_messages > 0:
             self._save_messages(t_oldest, channel_data["name"], history_data_obj.text)
 
-    def _update_state(self, channel_id: str, t_latest: datetime.datetime):
+    def _update_state(self, channel_id: str, t_latest: datetime.datetime) -> None:
         """Update and persist the state after processing a day"""
-        if hasattr(self, "state_manager"):
+        if self.state_manager is not None:
             self.state_manager.room_state[channel_id]["lastsaved"] = t_latest
             self.state_manager.save()
 
@@ -505,7 +532,9 @@ class RocketChatExporter:
 
         return channel_data["begintime"]
 
-    def _save_messages(self, date: datetime.datetime, room_name: str, content: str):
+    def _save_messages(
+        self, date: datetime.datetime, room_name: str, content: str
+    ) -> None:
         """Save messages to file"""
         filename = os.path.join(
             self.config.output_dir, f"{date.strftime('%Y-%m-%d')}-{room_name}.json"
@@ -547,7 +576,7 @@ def setup_logging(log_level: str = "INFO") -> logging.Logger:
     return logger
 
 
-def parse_arguments():
+def parse_arguments() -> argparse.Namespace:
     """Parse command line arguments"""
     argparser_main = argparse.ArgumentParser()
     argparser_main.add_argument("configfile", help="Location of configuration file")
@@ -570,7 +599,9 @@ def parse_arguments():
     return argparser_main.parse_args()
 
 
-def parse_dates(args):
+def parse_dates(
+    args: argparse.Namespace,
+) -> Tuple[Optional[datetime.datetime], datetime.datetime]:
     """Parse start and end dates from arguments"""
     start_time = None
     if args.datestart:
@@ -587,7 +618,7 @@ def parse_dates(args):
     return start_time, end_time
 
 
-def main():
+def main() -> None:
     """Main export process - export Rocket.Chat history for all rooms"""
     args = parse_arguments()
     start_time, end_time = parse_dates(args)
