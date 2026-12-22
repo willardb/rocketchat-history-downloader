@@ -1,21 +1,20 @@
 # Rocket.Chat History Downloader
 
-A Python tool to export and download Rocket.Chat message history. Downloads raw JSON channel history for all joined channels, private groups, and direct messages with intelligent state management for incremental updates.
+A Python tool that downloads the raw JSON message history of all your joined Rocket.Chat channels, private groups, and direct messages.
 
 **Key Features:**
 
-- 📥 Downloads all accessible message history (channels, groups, DMs)
-- 💾 Saves one JSON file per channel per day
-- 🔄 Resumable downloads with automatic state tracking
-- 📅 Supports date range filtering
-- 🔐 Token or password authentication
-- 📊 Configurable logging levels
+- Saves one JSON file per room per day
+- Resumes after an interruption and only downloads new days
+- Filters by date range and by room
+- Retries temporary network errors and rate limits
+- Supports token or password authentication
 
 ## Quick Start
 
 ### Prerequisites
 
-- **Python 3.5+** (3.7+ recommended)
+- **Python 3.10+**
 - **[Pipenv](https://github.com/pypa/pipenv)** for dependency management
 - **Rocket.Chat account** with API access
 
@@ -31,20 +30,17 @@ A Python tool to export and download Rocket.Chat message history. Downloads raw 
 2. **Install dependencies:**
 
    ```bash
-   pipenv install
+   pipenv sync
    ```
 
-3. **Create output directory:**
+3. **Configure settings:**
 
-   ```bash
-   mkdir history-files
-   ```
-
-4. **Configure settings:**
    ```bash
    cp settings.cfg.EXAMPLE settings.cfg
    # Edit settings.cfg with your credentials and preferences
    ```
+
+The program creates the output directory if it does not exist.
 
 ## Configuration
 
@@ -53,7 +49,7 @@ Edit `settings.cfg` with your Rocket.Chat server details and preferences:
 ```ini
 [files]
 history_output_dir = ./history-files/
-history_statefile = rocketchat-history-statefile.pkl
+history_statefile = rocketchat-history-state.json
 
 [rc-api]
 # Authentication: Provide EITHER (user_id + auth_token) OR (user + pass)
@@ -61,13 +57,15 @@ history_statefile = rocketchat-history-statefile.pkl
 user_id = your_user_id_here
 auth_token = your_auth_token_here
 
-# OR username/password authentication:
+# OR username/password authentication (write a literal % as %%):
 # user = username_goes_here
 # pass = pwd_goes_here
 
 server = https://your.rocket.chat.server
-max_msg_count_per_day = 99999
+# Seconds to wait after each request
 pause_seconds = 1
+# Messages per request. A higher value needs fewer requests.
+page_size = 100
 
 [logging]
 # Console log level: DEBUG, INFO, WARNING, ERROR, CRITICAL
@@ -75,11 +73,13 @@ pause_seconds = 1
 level = INFO
 ```
 
+Write comments on their own line. A comment after a value becomes part of the value.
+
 ### Authentication Methods
 
 **Option 1: Token Authentication (Recommended)**
 
-Token-based authentication is more secure and doesn't require storing passwords.
+Token-based authentication doesn't require storing your password.
 
 1. Log into Rocket.Chat in your browser
 2. Open Developer Tools (F12)
@@ -102,95 +102,81 @@ user = your_username
 pass = your_password
 ```
 
-> **Note:** The application will automatically use token authentication if available, falling back to username/password if not. At least one authentication method must be configured.
+> **Note:** If both methods are configured, the program uses the token.
 
 ## Usage
 
-### Basic Usage
-
-Download all new history for all accessible channels, groups, and DMs:
+Download all new history, up to the end of yesterday (UTC):
 
 ```bash
 pipenv run python export_history.py settings.cfg
 ```
 
-This will:
-
-- Connect to your Rocket.Chat server
-- Download any messages not previously saved
-- Update the state file to track progress
-- Save JSON files as `YYYY-MM-DD-channelname.json`
-
-### Advanced Options
-
-**Download specific date range:**
+More examples:
 
 ```bash
+# See which rooms you can export
+pipenv run python export_history.py --list-rooms settings.cfg
+
+# See which days an export would cover, without downloading messages
+pipenv run python export_history.py --dry-run settings.cfg
+
+# Export a date range
 pipenv run python export_history.py -s 2024-01-01 -e 2024-12-31 settings.cfg
-```
 
-**One-time download without updating state** (useful for backups):
-
-```bash
-pipenv run python export_history.py -s 2024-01-01 -e 2024-12-31 -r settings.cfg
+# Export some rooms (quote the wildcard)
+pipenv run python export_history.py --room "team-*" --exclude team-random settings.cfg
 ```
 
 **Command-line options:**
 
-- `-s, --datestart` - Start date (format: YYYY-MM-DD)
-- `-e, --dateend` - End date (format: YYYY-MM-DD)
-- `-r, --readonlystate` - Don't update the state file
+- `-s, --datestart` - First day to export (YYYY-MM-DD, UTC). Ignores saved progress and does not change it.
+- `-e, --dateend` - Last day to export (YYYY-MM-DD, UTC). Default: yesterday.
+- `-r, --readonlystate` - Don't create or update the state file
+- `--room` - Only export rooms with this name or ID. Repeatable, `*` is a wildcard.
+- `--exclude` - Skip rooms with this name or ID. Repeatable, `*` is a wildcard.
+- `--list-rooms` - List rooms and exit
+- `--dry-run` - Show the days to export for each room and exit
+
+**Exit codes:** `0` for success, `1` if the export stopped or any room failed, `2` for invalid arguments, and `130` if interrupted.
 
 ### Resumable Downloads
 
-The downloader automatically saves progress after each day's messages. If interrupted:
+The program fetches each room in windows of 1 to 365 days and saves progress after each window. The window grows for quiet rooms and shrinks for busy rooms.
 
-1. Simply run the command again
-2. It will resume from the last completed day
-3. No duplicate downloads or re-processing
+- If a run is interrupted, run the same command again. It resumes after the last saved window.
+- If one room fails, the other rooms still export. The next run tries the failed room again.
+- A day that is not over yet in UTC is never marked as saved. The next run exports it again.
+- Edits and deletions in days that are already saved are not picked up. Use `-s` to export those days again.
 
-State is stored in the file specified by `history_statefile` in your config.
+### Upgrading from an Older Version
+
+- **State file:** The first run converts the old pickle state file to JSON and keeps the original with a `.bak` suffix. Keep your current `history_statefile` value. If you change the name in the config, rename the file too, or the program exports everything again.
+- **Filenames:** New files include the room ID. Existing files keep their names, and exporting an old day again creates a second file.
+- **Config:** `max_msg_count_per_day` is no longer used. The program always fetches every message.
 
 ## Logging
 
-Configure logging verbosity in `settings.cfg`:
-
-```ini
-[logging]
-level = INFO  # DEBUG, INFO, WARNING, ERROR, or CRITICAL
-```
-
-**Log Levels:**
-| Level | Description | Use When |
-|-------|-------------|----------|
-| `DEBUG` | Detailed diagnostic information | Troubleshooting issues |
-| `INFO` | General progress updates (default) | Normal operation |
-| `WARNING` | Unexpected but handled situations | Monitoring for issues |
-| `ERROR` | Operation failures | Identifying problems |
-| `CRITICAL` | Severe errors | Critical failures |
-
-**Output:**
-
-- **Console:** Displays messages at the configured level
-- **export_history.log:** Always captures DEBUG-level details for troubleshooting
+- **Console:** Shows messages at the `level` from `settings.cfg`
+- **export_history.log:** Always includes `DEBUG` details, including room IDs
 
 ## Output Format
 
-Downloaded messages are saved as JSON files with the naming convention:
-
 ```
-YYYY-MM-DD-channelname.json
+YYYY-MM-DD-roomname-roomid.json
 ```
 
 Example:
 
 ```
-2024-10-01-general.json
-2024-10-01-direct-username.json
-2024-10-02-project-team.json
+2024-10-01-general-GENERAL.json
+2024-10-01-direct-alice-x7Kq2mPfWb9RtYc4L.json
 ```
 
-Each file contains the raw JSON response from the Rocket.Chat API for that channel/day.
+- Days are UTC days.
+- Characters that are not safe in filenames become `_`.
+- Direct messages use the usernames of the other members.
+- Each file contains `{"success": true, "messages": [...]}` with the raw messages from the API, newest first.
 
 ## Troubleshooting
 
@@ -202,27 +188,32 @@ Each file contains the raw JSON response from the Rocket.Chat API for that chann
 
 **Missing messages:**
 
-- Check that your account has access to the channels
-- Verify the date range includes the message dates
+- Check that your account has access to the room with `--list-rooms`
+- Verify the date range includes the message dates in UTC
 - Review `export_history.log` for errors
+
+**The export is slow:**
+
+- Increase `page_size`
+- Reduce `pause_seconds` if your server does not rate limit you
 
 **State file issues:**
 
-- Delete `rocketchat-history-statefile.pkl` to start fresh
-- Use `-r` flag to test without modifying state
+- Delete the state file to export everything again
+- Use `-r` to test without modifying state
 
 ## Testing
 
-Run the test suite:
-
 ```bash
-export PATH="/Users/russ.brennan/Library/Python/3.7/bin:$PATH"
-pipenv run pytest test_export_history.py -v
+pipenv sync --dev
+pipenv run pytest
 ```
+
+The tests use a fake server and need no Rocket.Chat account.
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+This project is licensed under the GNU General Public License v3. See the LICENSE file for details.
 
 ## Contributing
 

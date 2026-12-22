@@ -1,661 +1,645 @@
-"""
-Description:
-    Download and store raw JSON channel history for joined standard
-    channels and direct messages. Specify start and/or end date bounds
-    or use defaults of room creation and yesterday (respectively)
+"""Download raw JSON history for joined Rocket.Chat channels, groups, and direct messages.
 
-Dependencies:
-    pipenv install
-        rocketchat_API - Python API wrapper for Rocket.Chat
-            https://github.com/jadolg/rocketchat_API
-            (pipenv install rocketchat_API)
+See README.md for setup and usage. All dates and day boundaries are in UTC.
 
-    Actual Rocket.Chat API
-        https://rocket.chat/docs/developer-guides/rest-api/channels/history/
-
-Configuration:
-    settings.cfg contains Rocket.Chat login information and file paths
-
-Commands:
-    pipenv run python export_history.py settings.cfg
-    pipenv run python export_history.py -s 2000-01-01 -e 2018-01-01 -r settings.cfg
-    etc
-
-Notes:
-    None
-
-Author:
-    Ben Willard <willardb@gmail.com> (https://github.com/willardb)
+Author: Ben Willard <willardb@gmail.com> (https://github.com/willardb)
 """
 
-import datetime
-import pickle
-import os
-import json
-import logging
-import pprint
+from __future__ import annotations
+
 import argparse
 import configparser
+import datetime
+import fnmatch
+import io
+import json
+import logging
+import os
+import pickle
 import re
+import shutil
+import sys
 from time import sleep
-from typing import Any, Dict, NoReturn, Optional, Tuple
+from typing import Any
+
+import requests
+from rocketchat_API.APIExceptions.RocketExceptions import (
+    RocketApiException,
+    RocketAuthenticationException,
+    RocketBadStatusCodeException,
+    RocketConnectionException,
+)
 from rocketchat_API.rocketchat import RocketChat
 
-
-VERSION = 1.1
+STATE_VERSION = 1.2
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 SHORT_DATE_FORMAT = "%Y-%m-%d"
 ONE_DAY = datetime.timedelta(days=1)
-TODAY = datetime.datetime.today()
-YESTERDAY = TODAY - ONE_DAY
-NULL_DATE = datetime.datetime(1, 1, 1, 0, 0, 0, 0)
+ONE_MICROSECOND = datetime.timedelta(microseconds=1)
+NULL_DATE = datetime.datetime(1, 1, 1)
+STATE_DATE_FIELDS = ("lastsaved", "begintime", "lastmessage")
 
 MAX_RETRIES = 5
 BASE_RETRY_DELAY = 2
 MAX_RETRY_DELAY = 300
+MAX_POLITE_PAUSE = 10
 
+DEFAULT_PAGE_SIZE = 100
+INITIAL_WINDOW_DAYS = 7
+MAX_WINDOW_DAYS = 365
+MAX_PAGES_PER_WINDOW = 20
 
-class _HistoryResponse:
-    """Wrapper for history API results (supports both response objects and generators)."""
+MAX_NAME_BYTES = 100
 
-    def __init__(self, data: Dict[str, Any]) -> None:
-        self._data = data
-
-    def json(self) -> Dict[str, Any]:
-        return self._data
-
-    @property
-    def text(self) -> str:
-        return json.dumps(self._data)
-
-
-def _wrap_history_result(result: Any) -> Any:
-    """Return a response-like object with .json() and .text. Handles generator from newer rocketchat_API."""
-    if hasattr(result, "json") and callable(result.json):
-        return result
-    # Generator or list of messages from rocketchat_API
-    messages = list(result) if hasattr(result, "__iter__") and not isinstance(result, (dict, str)) else result
-    return _HistoryResponse({"success": True, "messages": messages})
-
-
-class RateLimitError(Exception):
-    """Raised when API rate limit is exceeded"""
-
-    pass
+ROOM_LIST_METHODS = {
+    "channels": "channels.list.joined",
+    "ims": "dm.list",
+    "groups": "groups.list",
+}
+HISTORY_METHODS = {
+    "channels": "channels.history",
+    "ims": "dm.history",
+    "groups": "groups.history",
+}
 
 
 class ExportError(Exception):
-    """Base exception for export errors"""
+    """An expected failure with a message for the user."""
 
-    pass
 
+class AuthenticationError(ExportError):
+    """The server rejected the credentials, so no other request can succeed."""
 
-class Config:
-    """Configuration container"""
 
-    def __init__(self, config_file: str) -> None:
-        self.config = configparser.ConfigParser()
-        self.config.read(config_file)
+def utc_now() -> datetime.datetime:
+    """Return the current UTC time without tzinfo, to match the saved state."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
-    @property
-    def polite_pause(self) -> int:
-        return int(self.config["rc-api"]["pause_seconds"])
 
-    @property
-    def count_max(self) -> int:
-        return int(self.config["rc-api"]["max_msg_count_per_day"])
+def start_of_day(value: datetime.datetime) -> datetime.datetime:
+    """Return midnight on the day of value."""
+    return value.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    @property
-    def output_dir(self) -> str:
-        return self.config["files"]["history_output_dir"]
 
-    @property
-    def state_file(self) -> str:
-        return (
-            self.output_dir.rstrip("/")
-            + "/"
-            + self.config["files"]["history_statefile"]
-        )
+def end_of_day(value: datetime.datetime) -> datetime.datetime:
+    """Return the last microsecond of the day of value."""
+    return value.replace(hour=23, minute=59, second=59, microsecond=999999)
 
-    @property
-    def user_id(self) -> Optional[str]:
-        """Get user_id if available, otherwise None"""
-        return self.config.get("rc-api", "user_id", fallback=None)
 
-    @property
-    def auth_token(self) -> Optional[str]:
-        """Get auth_token if available, otherwise None"""
-        return self.config.get("rc-api", "auth_token", fallback=None)
-
-    @property
-    def username(self) -> Optional[str]:
-        """Get username if available, otherwise None"""
-        return self.config.get("rc-api", "user", fallback=None)
-
-    @property
-    def password(self) -> Optional[str]:
-        """Get password if available, otherwise None"""
-        return self.config.get("rc-api", "pass", fallback=None)
-
-    def has_token_auth(self) -> bool:
-        """Check if token-based authentication is configured"""
-        return self.user_id is not None and self.auth_token is not None
-
-    def has_password_auth(self) -> bool:
-        """Check if username/password authentication is configured"""
-        return self.username is not None and self.password is not None
-
-    @property
-    def server(self) -> str:
-        return self.config["rc-api"]["server"]
-
-    @property
-    def log_level(self) -> str:
-        """Get logging level from config, default to INFO"""
-        return self.config.get("logging", "level", fallback="INFO").upper()
-
-
-class StateManager:
-    """Manages room state persistence"""
-
-    def __init__(self, state_file: str, logger: logging.Logger, readonly: bool = False):
-        self.state_file = state_file
-        self.logger = logger
-        self.readonly = readonly
-        self.room_state = {}
-
-    def load(self) -> Dict[str, Any]:
-        """Load state from file or create new state if file doesn't exist"""
-        if os.path.isfile(self.state_file):
-            self._load_existing_state()
-        else:
-            self._create_new_state()
-
-        return self.room_state
-
-    def _load_existing_state(self) -> None:
-        """Load and validate existing state file"""
-        self.logger.info("Loading state from %s", self.state_file)
-
-        with open(self.state_file, "rb") as sf:
-            self.room_state = pickle.load(sf)
-
-        num_rooms = len([k for k in self.room_state.keys() if k != "_meta"])
-        self.logger.info("Loaded state with %d rooms", num_rooms)
-
-        schema_version = (
-            1.0
-            if "_meta" not in self.room_state
-            else self.room_state["_meta"]["schema_version"]
-        )
-        if schema_version < VERSION:
-            self._upgrade_schema(schema_version)
-
-    def _create_new_state(self) -> None:
-        """Create new empty state"""
-        self.logger.info("Creating new state file")
-        self.room_state = {"_meta": {"schema_version": VERSION}}
-
-    def save(self) -> None:
-        """Save state to file (unless in readonly mode)"""
-        if self.readonly:
-            self.logger.debug("Readonly mode: skipping state save")
-            return
-
-        with open(self.state_file, "wb") as sf:
-            pickle.dump(self.room_state, sf)
-
-    def _upgrade_schema(self, old_schema_version: float) -> None:
-        """Modify the data in the saved state file as needed for new versions"""
-        cur_schema_version = old_schema_version
-        self.logger.info(
-            "State schema version of %s is less than current version of %s",
-            str(old_schema_version),
-            str(VERSION),
-        )
-
-        if cur_schema_version < 1.1:
-            self.logger.info("Upgrading %s to 1.1...", str(cur_schema_version))
-            t_typemap = {"direct": "ims", "channel": "channels"}
-            for t_id in self.room_state:
-                if t_id != "_meta":
-                    self.room_state[t_id]["type"] = t_typemap.get(
-                        self.room_state[t_id]["type"], self.room_state[t_id]["type"]
-                    )
-            self.room_state["_meta"] = {"schema_version": 1.1}
-            self.logger.info("Finished %s to 1.1...", str(cur_schema_version))
-            cur_schema_version = self.room_state["_meta"]["schema_version"]
-            self.logger.debug("\n%s", pprint.pformat(self.room_state))
-
-    def assemble_state(self, room_json: Dict[str, Any], room_type: str) -> None:
-        """Build the state_array that tracks what needs to be saved"""
-        for channel in room_json.get(room_type, []):
-            if channel["_id"] not in self.room_state:
-                self.room_state[channel["_id"]] = {
-                    "name": channel.get("name", f"direct-{channel['_id']}"),
-                    "type": room_type,
-                    "lastsaved": NULL_DATE,
-                    "begintime": (
-                        datetime.datetime.strptime(channel["ts"], DATE_FORMAT).replace(
-                            hour=0, minute=0, second=0, microsecond=0
-                        )
-                    ),
-                }
-
-            if channel.get("lm"):
-                lm = datetime.datetime.strptime(channel["lm"], DATE_FORMAT)
-            else:
-                lm = NULL_DATE
-            self.room_state[channel["_id"]]["lastmessage"] = lm
-
-
-class RocketChatExporter:
-    """Main exporter class"""
-
-    rocket: Optional[RocketChat] = None
-    state_manager: Optional['StateManager'] = None
-    polite_pause: int
-
-    def __init__(self, config: Config, logger: logging.Logger) -> None:
-        self.config = config
-        self.logger = logger
-        self.polite_pause = config.polite_pause
-
-    def connect(self) -> None:
-        """Initialize and verify RocketChat API connection"""
-        self.logger.info("Connecting to Rocket.Chat server: %s", self.config.server)
-
-        # Try token authentication first, fall back to username/password
-        if self.config.has_token_auth():
-            self.logger.info("Using token-based authentication")
-            self.rocket = RocketChat(
-                user_id=self.config.user_id,
-                auth_token=self.config.auth_token,
-                server_url=self.config.server,
-            )
-        elif self.config.has_password_auth():
-            self.logger.info("Using username/password authentication")
-            self.rocket = RocketChat(
-                user=self.config.username,
-                password=self.config.password,
-                server_url=self.config.server,
-            )
-        else:
-            raise ExportError(
-                "No valid authentication credentials found in settings file. "
-                "Please provide either:\n"
-                "  1. user_id and auth_token, or\n"
-                "  2. user and pass\n"
-                "in the [rc-api] section of your settings.cfg file."
-            )
-
-        me = self.rocket.me()
-        if me['success'] == True:
-            self.logger.info("Successfully connected")
-
-        sleep(self.polite_pause)
-
-    def fetch_rooms(self, state_manager: StateManager) -> None:
-        """Fetch all rooms and update state with room metadata"""
-        self.logger.info("Fetching room list from server")
-
-        self._fetch_and_assemble_room_type(state_manager, "channels")
-        self._fetch_and_assemble_room_type(state_manager, "ims")
-        self._fetch_and_assemble_room_type(state_manager, "groups")
-
-        state_manager.save()
-        self.logger.info("Room state updated")
-
-    def _fetch_and_assemble_room_type(
-        self, state_manager: StateManager, room_type: str
-    ) -> None:
-        """Fetch rooms of a specific type and add to state"""
-        if room_type == "channels":
-            rooms_json = {"channels": list(self.rocket.channels_list_joined())}
-        elif room_type == "ims":
-            rooms_json = {"ims": list(self.rocket.dm_list())}
-        elif room_type == "groups":
-            rooms_json = {"groups": list(self.rocket.groups_list())}
-        else:
-            raise ValueError(f"Unknown room type: {room_type}")
-
-        state_manager.assemble_state(rooms_json, room_type)
-        sleep(self.polite_pause)
-
-    def _get_history_with_retry(
-        self,
-        channel_id: str,
-        channel_type: str,
-        t_oldest: datetime.datetime,
-        t_latest: datetime.datetime,
-    ) -> Any:
-        """Fetch history with exponential backoff retry logic"""
-        retry_count = 0
-
-        while retry_count < MAX_RETRIES:
-            retry_count += 1
-            self.logger.debug("invoking API to get messages (attempt %d)", retry_count)
-
-            try:
-                history_data_obj = self._call_history_api(
-                    channel_id, channel_type, t_oldest, t_latest
-                )
-
-                try:
-                    history_data = history_data_obj.json()
-                except json.decoder.JSONDecodeError as e:
-                    self.logger.error("Error parsing API response: %s", e)
-                    if retry_count < MAX_RETRIES:
-                        delay = min(
-                            BASE_RETRY_DELAY * (2 ** (retry_count - 1)), MAX_RETRY_DELAY
-                        )
-                        self.logger.info("Retrying in %d seconds...", delay)
-                        sleep(delay)
-                        continue
-                    raise ExportError(
-                        f"Failed to parse JSON after {MAX_RETRIES} retries"
-                    ) from e
-
-                if not history_data.get("success", False):
-                    self._handle_api_error(history_data, retry_count)
-                    continue
-
-                return history_data_obj
-
-            except RateLimitError:
-                if retry_count >= MAX_RETRIES:
-                    raise
-                continue
-
-        raise ExportError(f"Failed to fetch history after {MAX_RETRIES} retries")
-
-    def _call_history_api(
-        self,
-        channel_id: str,
-        channel_type: str,
-        t_oldest: datetime.datetime,
-        t_latest: datetime.datetime,
-    ) -> Any:
-        """Call the appropriate history API based on channel type"""
-        api_params = {
-            "count": self.config.count_max,
-            "inclusive": "true",
-            "latest": get_rocketchat_timestamp(t_latest),
-            "oldest": get_rocketchat_timestamp(t_oldest),
-        }
-
-        if channel_type == "channels":
-            result = self.rocket.channels_history(channel_id, **api_params)
-        elif channel_type == "ims":
-            result = self.rocket.dm_history(channel_id, **api_params)
-        elif channel_type == "groups":
-            result = self.rocket.groups_history(channel_id, **api_params)
-        else:
-            raise ExportError(f"Unknown channel type: {channel_type}")
-        return _wrap_history_result(result)
-
-    def _handle_api_error(
-        self, history_data: Dict[str, Any], retry_count: int
-    ) -> None:
-        """Handle API errors with appropriate retry logic"""
-        error_text = history_data.get("error", "Unknown error")
-        self.logger.error("API error: %s", error_text)
-
-        if "error-too-many-requests" in error_text:
-            self._handle_rate_limit_error(error_text)
-        else:
-            raise ExportError(f"Unhandled API error: {error_text}")
-
-    def _handle_rate_limit_error(self, error_text: str) -> NoReturn:
-        """Handle rate limit errors with appropriate wait time"""
-        seconds_search = re.search(
-            r"must wait (\d+) seconds", error_text, re.IGNORECASE
-        )
-        if not seconds_search:
-            raise ExportError("Cannot parse rate limit wait time from error message")
-
-        seconds_to_wait = int(seconds_search.group(1))
-
-        if seconds_to_wait >= MAX_RETRY_DELAY:
-            raise ExportError(f"Rate limit wait time too long: {seconds_to_wait}s")
-
-        self.logger.warning(
-            "Rate limited. Waiting %d seconds and adjusting pause...", seconds_to_wait
-        )
-        self.polite_pause = max(self.polite_pause, seconds_to_wait)
-        sleep(seconds_to_wait)
-        raise RateLimitError(f"Rate limit: wait {seconds_to_wait} seconds")
-
-    def export_room(
-        self,
-        channel_id: str,
-        channel_data: Dict[str, Any],
-        start_time: Optional[datetime.datetime],
-        end_time: datetime.datetime,
-    ) -> datetime.datetime:
-        """Export messages for a single room, day by day.
-        State is saved after each day to enable resumption on interruption.
-        """
-        self._log_room_export_start(channel_id, channel_data, start_time, end_time)
-
-        t_oldest = self._calculate_start_time(channel_data, start_time)
-
-        self._log_export_range(t_oldest, end_time, channel_data["lastmessage"])
-
-        while (t_oldest < end_time) and (t_oldest < channel_data["lastmessage"]):
-            t_latest = t_oldest + ONE_DAY - datetime.timedelta(microseconds=1)
-
-            self._export_single_day(channel_id, channel_data, t_oldest, t_latest)
-            self._update_state(channel_id, t_latest)
-
-            t_oldest += ONE_DAY
-            sleep(self.polite_pause)
-
-        self.logger.info("------------------------\n")
-        return end_time
-
-    def _log_room_export_start(
-        self,
-        channel_id: str,
-        channel_data: Dict[str, Any],
-        start_time: Optional[datetime.datetime],
-        end_time: datetime.datetime,
-    ) -> None:
-        """Log the start of room export with key details"""
-        self.logger.info("------------------------")
-        self.logger.info("Processing room: %s (%s)", channel_data["name"], channel_id)
-        self.logger.debug("Date range: %s to %s", start_time, end_time)
-        self.logger.debug("Last saved: %s", channel_data["lastsaved"])
-
-    def _log_export_range(
-        self,
-        t_oldest: datetime.datetime,
-        end_time: datetime.datetime,
-        last_message: datetime.datetime,
-    ) -> None:
-        """Log the actual range of messages to be exported"""
-        if (t_oldest < end_time) and (t_oldest < last_message):
-            self.logger.info("Exporting messages in time range: %s to %s", t_oldest, end_time)
-        else:
-            self.logger.info(
-                "No messages to export in range: %s to %s", t_oldest, end_time
-            )
-
-    def _export_single_day(
-        self,
-        channel_id: str,
-        channel_data: Dict[str, Any],
-        t_oldest: datetime.datetime,
-        t_latest: datetime.datetime,
-    ) -> None:
-        """Export messages for a single day"""
-        self.logger.info("Processing day: %s", t_oldest.date())
-
-        history_data_obj = self._get_history_with_retry(
-            channel_id, channel_data["type"], t_oldest, t_latest
-        )
-        history_data = history_data_obj.json()
-
-        num_messages = len(history_data.get("messages", []))
-        self.logger.info("  Found %d messages", num_messages)
-
-        if num_messages > self.config.count_max:
-            self.logger.error(
-                "  Too many messages for this day (%d > %d). SKIPPING.",
-                num_messages,
-                self.config.count_max,
-            )
-        elif num_messages > 0:
-            self._save_messages(t_oldest, channel_data["name"], history_data_obj.text)
-
-    def _update_state(self, channel_id: str, t_latest: datetime.datetime) -> None:
-        """Update and persist the state after processing a day"""
-        if self.state_manager is not None:
-            self.state_manager.room_state[channel_id]["lastsaved"] = t_latest
-            self.state_manager.save()
-
-    def _calculate_start_time(
-        self, channel_data: Dict[str, Any], start_time: Optional[datetime.datetime]
-    ) -> datetime.datetime:
-        """Calculate the starting time for message export.
-
-        Priority:
-        1. Use explicit start_time if provided (respecting channel begin time)
-        2. Resume from last saved point if available
-        3. Start from channel creation time
-        """
-        if start_time is not None:
-            return max(channel_data["begintime"], start_time)
-
-        if channel_data["lastsaved"] != NULL_DATE:
-            return channel_data["lastsaved"] + datetime.timedelta(microseconds=1)
-
-        return channel_data["begintime"]
-
-    def _save_messages(
-        self, date: datetime.datetime, room_name: str, content: str
-    ) -> None:
-        """Save messages to file"""
-        filename = os.path.join(
-            self.config.output_dir, f"{date.strftime('%Y-%m-%d')}-{room_name}.json"
-        )
-        with open(filename, "wb") as f:
-            f.write(content.encode("utf-8").strip())
+def last_complete_day_end() -> datetime.datetime:
+    """Return the end of yesterday in UTC."""
+    return start_of_day(utc_now()) - ONE_MICROSECOND
 
 
 def get_rocketchat_timestamp(in_date: datetime.datetime) -> str:
-    """Take in a date and return it converted to a Rocket.Chat timestamp"""
-    s = in_date.strftime(DATE_FORMAT)
-    return s[:-4] + "Z"
+    """Return the date as a Rocket.Chat timestamp, which has milliseconds."""
+    return in_date.strftime(DATE_FORMAT)[:-4] + "Z"
+
+
+def safe_filename(name: str) -> str:
+    """Return the name with unsafe characters replaced and its length limited."""
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)
+    cleaned = cleaned.encode("utf-8")[:MAX_NAME_BYTES].decode("utf-8", "ignore")
+    return cleaned.strip(". ") or "room"
+
+
+def write_atomic(path: str, content: bytes) -> None:
+    """Write a file so that an interrupted write leaves the old file in place."""
+    temp_path = path + ".tmp"
+    with open(temp_path, "wb") as f:
+        f.write(content)
+    os.replace(temp_path, path)
+
+
+class Config:
+    """Validated settings from the configuration file."""
+
+    def __init__(self, config_file: str) -> None:
+        self._file = config_file
+        self._parser = configparser.ConfigParser()
+        try:
+            with open(config_file, encoding="utf-8") as f:
+                self._parser.read_file(f)
+        except (OSError, UnicodeDecodeError, configparser.Error) as e:
+            raise ExportError(
+                f"Cannot read config file {config_file}: {e}\n"
+                "Copy settings.cfg.EXAMPLE to settings.cfg to create one."
+            ) from e
+
+        self.output_dir = self._required("files", "history_output_dir")
+        self.state_file = os.path.join(
+            self.output_dir, self._required("files", "history_statefile")
+        )
+        self.server = self._required("rc-api", "server").rstrip("/")
+        self.polite_pause = self._integer("pause_seconds", default=1, minimum=0)
+        self.page_size = self._integer("page_size", default=DEFAULT_PAGE_SIZE, minimum=1)
+        self.user_id = self._get("rc-api", "user_id")
+        self.auth_token = self._get("rc-api", "auth_token")
+        self.username = self._get("rc-api", "user")
+        self.password = self._get("rc-api", "pass")
+        self.log_level = (self._get("logging", "level") or "INFO").upper()
+        self.has_old_count_setting = bool(self._get("rc-api", "max_msg_count_per_day"))
+
+    def _get(self, section: str, key: str) -> str | None:
+        try:
+            return self._parser.get(section, key, fallback=None) or None
+        except configparser.InterpolationError as e:
+            raise ExportError(
+                f"Invalid value for {key} in {self._file}. Write a literal % as %%."
+            ) from e
+
+    def _required(self, section: str, key: str) -> str:
+        value = self._get(section, key)
+        if value is None:
+            raise ExportError(f"Missing setting {key} in section [{section}] of {self._file}")
+        return value
+
+    def _integer(self, key: str, default: int, minimum: int) -> int:
+        value = self._get("rc-api", key)
+        if value is None:
+            return default
+        if not value.isdecimal() or int(value) < minimum:
+            raise ExportError(f"{key} must be a whole number of at least {minimum}, not {value!r}")
+        return int(value)
+
+    def has_token_auth(self) -> bool:
+        """Return whether token-based authentication is configured."""
+        return bool(self.user_id and self.auth_token)
+
+    def has_password_auth(self) -> bool:
+        """Return whether username and password authentication is configured."""
+        return bool(self.username and self.password)
+
+
+class _StateUnpickler(pickle.Unpickler):
+    """Unpickler that only allows the types that old state files contain."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) in {("datetime", "datetime"), ("_codecs", "encode")}:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"unexpected type {module}.{name}")
+
+
+class StateManager:
+    """Loads and saves the export progress of each room."""
+
+    def __init__(self, state_file: str, logger: logging.Logger, readonly: bool = False) -> None:
+        self.state_file = state_file
+        self.logger = logger
+        self.readonly = readonly
+        self.room_state: dict[str, Any] = {"_meta": {"schema_version": STATE_VERSION}}
+        self._needs_backup = False
+
+    def load(self) -> dict[str, Any]:
+        """Load the state file, or start with empty state if there is none."""
+        if not os.path.isfile(self.state_file):
+            self.logger.info("No state file at %s, starting fresh", self.state_file)
+            return self.room_state
+
+        with open(self.state_file, "rb") as f:
+            content = f.read()
+        try:
+            self.room_state = self._decode(content)
+        except Exception as e:  # Corrupt pickle data can raise almost any exception.
+            raise ExportError(
+                f"Cannot read state file {self.state_file}: {e}\n"
+                "Restore it from a backup, or move it away to export everything again."
+            ) from e
+        self.logger.info("Loaded state with %d rooms", len(self.room_state) - 1)
+        return self.room_state
+
+    def _decode(self, content: bytes) -> dict[str, Any]:
+        """Decode JSON state, or the pickle state that version 1.1 and older wrote."""
+        if content.lstrip()[:1] in (b"{", b"["):
+            state = json.loads(content)
+        else:
+            state = _StateUnpickler(io.BytesIO(content)).load()
+            self._needs_backup = True
+        if not isinstance(state, dict):
+            raise ValueError("unexpected content")
+
+        version = state.pop("_meta", {"schema_version": 1.0})["schema_version"]
+        if version > STATE_VERSION:
+            raise ValueError(f"version {version} is newer than this program supports")
+        old_types = {"direct": "ims", "channel": "channels"}
+        for room in state.values():
+            room["type"] = old_types.get(room["type"], room["type"])
+            for field in STATE_DATE_FIELDS:
+                if isinstance(room[field], str):
+                    room[field] = datetime.datetime.fromisoformat(room[field])
+        return {"_meta": {"schema_version": STATE_VERSION}, **state}
+
+    def save(self) -> None:
+        """Save the state file, unless in readonly mode."""
+        if self.readonly:
+            return
+        if self._needs_backup:
+            shutil.copy2(self.state_file, self.state_file + ".bak")
+            self.logger.info("Converted state to JSON, old state is in %s.bak", self.state_file)
+            self._needs_backup = False
+        content = json.dumps(self.room_state, indent=2, default=datetime.datetime.isoformat)
+        write_atomic(self.state_file, content.encode("utf-8"))
+
+    def update_rooms(
+        self, rooms: list[dict[str, Any]], room_type: str, own_username: str | None
+    ) -> list[str]:
+        """Add new rooms, refresh names and last message times, and return the room IDs."""
+        for room in rooms:
+            state = self.room_state.setdefault(
+                room["_id"],
+                {
+                    "lastsaved": NULL_DATE,
+                    "begintime": start_of_day(parse_timestamp(room["ts"])),
+                },
+            )
+            state["name"] = get_room_name(room, own_username)
+            state["type"] = room_type
+            state["lastmessage"] = parse_timestamp(room["lm"]) if room.get("lm") else NULL_DATE
+        return [room["_id"] for room in rooms]
+
+
+def parse_timestamp(value: str) -> datetime.datetime:
+    """Parse a Rocket.Chat timestamp."""
+    return datetime.datetime.strptime(value, DATE_FORMAT)
+
+
+def get_room_name(room: dict[str, Any], own_username: str | None) -> str:
+    """Return the room name, or a name from the other members of a direct message."""
+    if room.get("name"):
+        return room["name"]
+    others = [name for name in room.get("usernames") or [] if name != own_username]
+    return "direct-" + ("-".join(others) or room["_id"])
+
+
+def calculate_start_time(
+    room: dict[str, Any], start_time: datetime.datetime | None
+) -> datetime.datetime:
+    """Return the first day to export.
+
+    An explicit start wins over saved progress. The result is always midnight, because a
+    partial day would overwrite the file for the full day.
+    """
+    if start_time is not None:
+        return max(room["begintime"], start_time)
+    if room["lastsaved"] != NULL_DATE:
+        return start_of_day(room["lastsaved"] + ONE_MICROSECOND)
+    return room["begintime"]
+
+
+def calculate_range(
+    room: dict[str, Any], start_time: datetime.datetime | None, end_time: datetime.datetime
+) -> tuple[datetime.datetime, datetime.datetime] | None:
+    """Return the first and last moment to export, or None if there is nothing new."""
+    oldest = calculate_start_time(room, start_time)
+    latest = min(end_time, end_of_day(room["lastmessage"]))
+    return (oldest, latest) if oldest <= latest else None
+
+
+class RocketChatExporter:
+    """Fetches rooms and messages from the server and writes them to files."""
+
+    def __init__(self, config: Config, logger: logging.Logger, state: StateManager) -> None:
+        self.config = config
+        self.logger = logger
+        self.state = state
+        self.polite_pause = config.polite_pause
+        self.username: str | None = None
+        self.rocket: RocketChat | None = None
+
+    def connect(self) -> None:
+        """Log in and verify the connection."""
+        self.logger.info("Connecting to %s", self.config.server)
+        if self.config.has_token_auth():
+            credentials = {
+                "user_id": self.config.user_id,
+                "auth_token": self.config.auth_token,
+            }
+        elif self.config.has_password_auth():
+            credentials = {"user": self.config.username, "password": self.config.password}
+        else:
+            raise ExportError(
+                "No credentials found. Set user_id and auth_token, or user and pass, "
+                "in the [rc-api] section of the config file."
+            )
+
+        try:
+            self.rocket = RocketChat(server_url=self.config.server, **credentials)
+        except RocketAuthenticationException as e:
+            raise AuthenticationError("Login failed: wrong username or password") from e
+        except (RocketConnectionException, requests.RequestException) as e:
+            raise ExportError(f"Login failed: {e or 'unexpected server response'}") from e
+        self.username = self._api_get("me").get("username")
+        self.logger.info("Connected as %s", self.username)
+
+    def fetch_rooms(self) -> list[str]:
+        """Update the state with all current rooms and return their IDs."""
+        room_ids = []
+        for room_type, method in ROOM_LIST_METHODS.items():
+            rooms, _ = self._fetch_all(method, room_type)
+            room_ids += self.state.update_rooms(rooms, room_type, self.username)
+        return room_ids
+
+    def export_room(
+        self,
+        room_id: str,
+        start_time: datetime.datetime | None,
+        end_time: datetime.datetime,
+    ) -> None:
+        """Export one room in windows of whole days.
+
+        Progress is saved after each window, except when start_time is set. The days before
+        start_time might not be exported, so saved progress would hide them from later runs.
+        """
+        room = self.state.room_state[room_id]
+        export_range = calculate_range(room, start_time, end_time)
+        if export_range is None:
+            self.logger.info("%s: nothing new", room["name"])
+            return
+
+        oldest, end = export_range
+        self.logger.info("%s: exporting %s to %s", room["name"], oldest.date(), end.date())
+        window_days = INITIAL_WINDOW_DAYS
+        while oldest <= end:
+            latest = min(oldest + window_days * ONE_DAY - ONE_MICROSECOND, end)
+            messages, pages = self._fetch_all(
+                HISTORY_METHODS[room["type"]],
+                "messages",
+                roomId=room_id,
+                inclusive="true",
+                oldest=get_rocketchat_timestamp(oldest),
+                latest=get_rocketchat_timestamp(latest),
+            )
+            self._save_messages(room_id, room["name"], messages)
+            self.logger.info(
+                "  %s to %s: %d messages", oldest.date(), latest.date(), len(messages)
+            )
+
+            if start_time is None:
+                saved = min(latest, last_complete_day_end())
+                room["lastsaved"] = max(room["lastsaved"], saved)
+                self.state.save()
+
+            if len(messages) < self.config.page_size:
+                window_days = min(window_days * 2, MAX_WINDOW_DAYS)
+            elif pages > MAX_PAGES_PER_WINDOW:
+                window_days = max(window_days // 2, 1)
+            oldest = latest + ONE_MICROSECOND
+
+    def _save_messages(self, room_id: str, name: str, messages: list[dict[str, Any]]) -> None:
+        """Write one file for each day that has messages."""
+        days: dict[str, list[dict[str, Any]]] = {}
+        for message in messages:
+            days.setdefault(message["ts"][:10], []).append(message)
+        for day, day_messages in days.items():
+            filename = f"{day}-{safe_filename(name)}-{safe_filename(room_id)}.json"
+            content = json.dumps({"success": True, "messages": day_messages})
+            write_atomic(os.path.join(self.config.output_dir, filename), content.encode("utf-8"))
+
+    def _fetch_all(self, method: str, key: str, **params: Any) -> tuple[list[dict[str, Any]], int]:
+        """Fetch every page of a list and return the unique items and the page count.
+
+        Only an empty page ends the list. A short page can mean that the server caps the page
+        size, which is why this does not use the pagination in rocketchat_API.
+        """
+        items: dict[str, dict[str, Any]] = {}
+        offset = pages = 0
+        previous_ids: list[str] = []
+        while True:
+            data = self._api_get(method, count=self.config.page_size, offset=offset, **params)
+            pages += 1
+            page = data.get(key) or []
+            if not page:
+                return list(items.values()), pages
+            ids = [item["_id"] for item in page]
+            if ids == previous_ids:
+                raise ExportError(f"{method} returned the same page twice")
+            for item in page:
+                items.setdefault(item["_id"], item)
+            previous_ids = ids
+            offset += len(page)
+
+    def _api_get(self, method: str, **params: Any) -> dict[str, Any]:
+        """Call the API, retry temporary failures, and pause after a success."""
+        for attempt in range(1, MAX_RETRIES + 1):
+            delay = min(BASE_RETRY_DELAY * 2 ** (attempt - 1), MAX_RETRY_DELAY)
+            self.logger.debug("GET %s %s (attempt %d)", method, params, attempt)
+            try:
+                data = self.rocket.call_api_get(method, **params)
+                if isinstance(data, dict):
+                    if data.get("success"):
+                        sleep(self.polite_pause)
+                        return data
+                    raise RocketApiException(200, "", data)
+                error = "response is not JSON"
+            except (RocketApiException, RocketBadStatusCodeException) as e:
+                error = str(e)
+                delay = self._get_retry_delay(method, e.status_code, error, delay)
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ) as e:
+                error = str(e)
+            except requests.RequestException as e:
+                raise ExportError(f"{method} failed: {e}") from e
+
+            if attempt < MAX_RETRIES:
+                self.logger.warning("%s failed: %s. Retrying in %ds", method, error, delay)
+                sleep(delay)
+        raise ExportError(f"{method} failed after {MAX_RETRIES} attempts: {error}")
+
+    def _get_retry_delay(self, method: str, status: int, error: str, delay: int) -> int:
+        """Return the seconds to wait before a retry, or raise if a retry cannot help."""
+        if status == 401:
+            raise AuthenticationError(f"The server rejected the credentials: {error}")
+        if status == 429 or "too-many-requests" in error:
+            slower = min(max(self.polite_pause * 2, 1), MAX_POLITE_PAUSE)
+            self.polite_pause = max(self.polite_pause, slower)
+            match = re.search(r"must wait (\d+) seconds", error, re.IGNORECASE)
+            delay = int(match.group(1)) if match else delay
+            if delay > MAX_RETRY_DELAY:
+                raise ExportError(f"Rate limit wait of {delay}s is too long, try again later")
+            return delay
+        if status >= 500:
+            return delay
+        raise ExportError(f"{method} failed: {error}")
 
 
 def setup_logging(log_level: str = "INFO") -> logging.Logger:
-    """Configure and return logger with specified log level"""
-    # Convert string log level to logging constant
-    numeric_level = getattr(logging, log_level.upper(), logging.INFO)
-
+    """Return a logger that writes everything to a file and log_level to the console."""
     logger = logging.getLogger("export_history")
-    logger.setLevel(logging.DEBUG)  # Set to DEBUG to allow handlers to filter
-
-    fh = logging.FileHandler("export_history.log")
-    fh.setLevel(logging.DEBUG)  # Always log DEBUG to file
-
-    ch = logging.StreamHandler()
-    ch.setLevel(numeric_level)  # Use configured level for console
-
-    formatter = logging.Formatter(
-        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    )
-    fh.setFormatter(formatter)
-    ch.setFormatter(formatter)
-
-    logger.addHandler(fh)
-    logger.addHandler(ch)
+    logger.setLevel(logging.DEBUG)
     logger.propagate = False
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
 
+    file_handler = logging.FileHandler("export_history.log", encoding="utf-8")
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(getattr(logging, log_level, logging.INFO))
+    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    for handler in (file_handler, console_handler):
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
     return logger
 
 
-def parse_arguments() -> argparse.Namespace:
-    """Parse command line arguments"""
-    argparser_main = argparse.ArgumentParser()
-    argparser_main.add_argument("configfile", help="Location of configuration file")
-    argparser_main.add_argument(
+def parse_date(value: str) -> datetime.datetime:
+    """Parse a YYYY-MM-DD command line date."""
+    try:
+        return datetime.datetime.strptime(value, SHORT_DATE_FORMAT)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a YYYY-MM-DD date") from e
+
+
+def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Download Rocket.Chat history as one JSON file per room per day."
+    )
+    parser.add_argument("configfile", help="location of the configuration file")
+    parser.add_argument(
         "-s",
         "--datestart",
-        help="Datetime to use for global starting point e.g. 2016-01-01 (implied T00:00:00.000Z)",
+        type=parse_date,
+        metavar="YYYY-MM-DD",
+        help="first UTC day to export (saved progress is ignored and not changed)",
     )
-    argparser_main.add_argument(
+    parser.add_argument(
         "-e",
         "--dateend",
-        help="Datetime to use for global ending point e.g. 2016-01-01 (implied T23:59:59.999Z)",
+        type=parse_date,
+        metavar="YYYY-MM-DD",
+        help="last UTC day to export (default: yesterday)",
     )
-    argparser_main.add_argument(
+    parser.add_argument(
         "-r",
         "--readonlystate",
-        help="Do not create or update history state file.",
         action="store_true",
+        help="do not create or update the state file",
     )
-    return argparser_main.parse_args()
+    parser.add_argument(
+        "--room",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="only export rooms with this name or ID (repeatable, * is a wildcard)",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="skip rooms with this name or ID (repeatable, * is a wildcard)",
+    )
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--list-rooms", action="store_true", help="list rooms and exit")
+    preview.add_argument(
+        "--dry-run", action="store_true", help="show the days to export for each room and exit"
+    )
+    args = parser.parse_args(argv)
+    if args.datestart and args.dateend and args.datestart > args.dateend:
+        parser.error("--datestart is after --dateend")
+    return args
 
 
-def parse_dates(
-    args: argparse.Namespace,
-) -> Tuple[Optional[datetime.datetime], datetime.datetime]:
-    """Parse start and end dates from arguments"""
-    start_time = None
-    if args.datestart:
-        start_time = datetime.datetime.strptime(
-            args.datestart, SHORT_DATE_FORMAT
-        ).replace(hour=0, minute=0, second=0, microsecond=0)
+def select_rooms(
+    room_ids: list[str], state: dict[str, Any], include: list[str], exclude: list[str]
+) -> list[str]:
+    """Return the room IDs that match the include and exclude patterns."""
 
-    end_time = YESTERDAY.replace(hour=23, minute=59, second=59, microsecond=999999)
-    if args.dateend:
-        end_time = datetime.datetime.strptime(args.dateend, SHORT_DATE_FORMAT).replace(
-            hour=23, minute=59, second=59, microsecond=999999
-        )
+    def matches(room_id: str, pattern: str) -> bool:
+        return room_id == pattern or fnmatch.fnmatchcase(state[room_id]["name"], pattern)
 
-    return start_time, end_time
+    for pattern in include:
+        if not any(matches(room_id, pattern) for room_id in room_ids):
+            raise ExportError(f"No room matches {pattern!r}. Use --list-rooms to see all rooms.")
+    return [
+        room_id
+        for room_id in room_ids
+        if (not include or any(matches(room_id, p) for p in include))
+        and not any(matches(room_id, p) for p in exclude)
+    ]
 
 
-def main() -> None:
-    """Main export process - export Rocket.Chat history for all rooms"""
-    args = parse_arguments()
-    start_time, end_time = parse_dates(args)
+def print_preview(
+    room_ids: list[str],
+    state: dict[str, Any],
+    dry_run: bool,
+    start_time: datetime.datetime | None,
+    end_time: datetime.datetime,
+) -> None:
+    """Print each room, and the days to export if dry_run is set."""
+    for room_id in room_ids:
+        room = state[room_id]
+        line = f"{room['type']:<9} {room_id:<36} {room['name']}"
+        if dry_run:
+            days = calculate_range(room, start_time, end_time)
+            line += f": {days[0].date()} to {days[1].date()}" if days else ": nothing new"
+        print(line)
 
-    config = Config(args.configfile)
-    logger = setup_logging(config.log_level)
 
-    logger.info("=" * 60)
-    logger.info("Starting Rocket.Chat history export")
-    logger.info("Log level: %s", config.log_level)
-    logger.info("Date range: %s to %s", start_time or "channel start", end_time)
-    logger.info("=" * 60)
+def run(args: argparse.Namespace, config: Config, logger: logging.Logger) -> int:
+    """Export the selected rooms and return the exit code."""
+    if config.has_old_count_setting:
+        logger.warning("max_msg_count_per_day is no longer used, you can remove it")
+    preview = args.list_rooms or args.dry_run
+    if not preview:
+        os.makedirs(config.output_dir, exist_ok=True)
 
-    if args.readonlystate:
-        logger.info("Readonly mode: state will not be updated")
-
-    # Initialize state and connection
-    state_manager = StateManager(config.state_file, logger, readonly=args.readonlystate)
-    room_state = state_manager.load()
-
-    exporter = RocketChatExporter(config, logger)
-    exporter.state_manager = state_manager
+    end_time = end_of_day(args.dateend) if args.dateend else last_complete_day_end()
+    state = StateManager(config.state_file, logger, readonly=args.readonlystate or preview)
+    state.load()
+    exporter = RocketChatExporter(config, logger, state)
     exporter.connect()
-    exporter.fetch_rooms(state_manager)
+    all_room_ids = exporter.fetch_rooms()
+    state.save()
+    room_ids = select_rooms(all_room_ids, state.room_state, args.room, args.exclude)
 
-    # Export each room
-    room_count = len([k for k in room_state.keys() if k != "_meta"])
-    logger.info("Exporting %d rooms...", room_count)
+    if preview:
+        print_preview(room_ids, state.room_state, args.dry_run, args.datestart, end_time)
+        return 0
 
-    for channel_id, channel_data in room_state.items():
-        if channel_id != "_meta":
-            exporter.export_room(channel_id, channel_data, start_time, end_time)
+    failures = []
+    for number, room_id in enumerate(room_ids, start=1):
+        logger.info("Room %d of %d", number, len(room_ids))
+        try:
+            exporter.export_room(room_id, args.datestart, end_time)
+        except AuthenticationError:
+            raise
+        except ExportError as e:
+            name = state.room_state[room_id]["name"]
+            logger.error("%s: %s", name, e)
+            failures.append(f"{name} ({room_id}): {e}")
 
-    logger.info("=" * 60)
+    if failures:
+        logger.error(
+            "%d of %d rooms failed:\n  %s", len(failures), len(room_ids), "\n  ".join(failures)
+        )
+        return 1
     logger.info("Export completed successfully")
-    logger.info("=" * 60)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line program and return the exit code."""
+    args = parse_arguments(argv)
+    try:
+        config = Config(args.configfile)
+        logger = setup_logging(config.log_level)
+    except (ExportError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    try:
+        return run(args, config, logger)
+    except (ExportError, OSError) as e:
+        logger.error("Export stopped: %s", e)
+        return 1
+    except KeyboardInterrupt:
+        logger.warning("Interrupted. Run the same command again to resume.")
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

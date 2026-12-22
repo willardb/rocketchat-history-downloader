@@ -5,6 +5,8 @@ name = "pypi"
 
 [packages]
 rocketchat-api = "==3.1.0"
+requests = "*"
 
 [dev-packages]
 pytest = "*"
+pytest-cov = "*"
