@@ -6,6 +6,7 @@ Run with: pipenv run pytest
 """
 
 import datetime
+import gzip
 import json
 import logging
 import os
@@ -122,11 +123,17 @@ def write_config(path, api="user_id = u\nauth_token = t\n", extra=""):
     )
 
 
+def read_jsonl_gz(path):
+    """Read all message objects from a gzipped JSON Lines file."""
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
 def exported(tmp_path):
     """Map each exported filename to its message IDs."""
     return {
-        p.name: [m["_id"] for m in json.loads(p.read_text())["messages"]]
-        for p in (tmp_path / "out").glob("*-*.json")
+        p.name: [m["_id"] for m in read_jsonl_gz(p)]
+        for p in (tmp_path / "out").glob("*-*.jsonl.gz")
     }
 
 
@@ -149,11 +156,28 @@ def test_exports_one_file_per_day(app, server, tmp_path):
     )
     assert app() == 0
     assert exported(tmp_path) == {
-        "2024-01-02-general-R1.json": ["b", "a"],
-        "2024-01-05-general-R1.json": ["c"],
+        "2024-01-02-general-R1.jsonl.gz": ["b", "a"],
+        "2024-01-05-general-R1.jsonl.gz": ["c"],
     }
-    content = json.loads((tmp_path / "out" / "2024-01-05-general-R1.json").read_text())
-    assert content["success"] is True
+    raw = gzip.decompress((tmp_path / "out" / "2024-01-02-general-R1.jsonl.gz").read_bytes())
+    lines = raw.decode("utf-8").splitlines()
+    assert raw.endswith(b"\n")
+    assert [json.loads(line)["_id"] for line in lines] == ["b", "a"]
+
+
+def test_jsonl_gz_preserves_utf8_and_fields(app, server, tmp_path):
+    message = {
+        "_id": "u1",
+        "ts": "2024-01-02T10:00:00.000Z",
+        "msg": "caf\u00e9 \U0001f680\nsecond line",
+        "reactions": {":+1:": {"usernames": ["alice"]}},
+    }
+    server.add_room("R1", "general", messages=[message])
+    assert app() == 0
+    path = tmp_path / "out" / "2024-01-02-general-R1.jsonl.gz"
+    raw_text = gzip.decompress(path.read_bytes()).decode("utf-8")
+    assert "caf\u00e9 \U0001f680" in raw_text
+    assert read_jsonl_gz(path) == [message]
 
 
 def test_all_room_types_are_exported(app, server, tmp_path):
@@ -163,9 +187,9 @@ def test_all_room_types_are_exported(app, server, tmp_path):
     server.add_room("D", kind="ims", messages=message, usernames=["me", "alice"])
     assert app() == 0
     assert set(exported(tmp_path)) == {
-        "2024-01-02-chan-C.json",
-        "2024-01-02-priv-G.json",
-        "2024-01-02-direct-alice-D.json",
+        "2024-01-02-chan-C.jsonl.gz",
+        "2024-01-02-priv-G.jsonl.gz",
+        "2024-01-02-direct-alice-D.jsonl.gz",
     }
 
 
@@ -175,7 +199,7 @@ def test_busy_day_is_complete_even_when_server_caps_pages(app, server, tmp_path,
     messages = [make_message(f"m{i}", f"2024-01-02T10:00:00.{i:03}Z") for i in range(250)]
     server.add_room("R1", "general", messages=messages)
     assert app() == 0
-    ids = exported(tmp_path)["2024-01-02-general-R1.json"]
+    ids = exported(tmp_path)["2024-01-02-general-R1.jsonl.gz"]
     assert len(ids) == len(set(ids)) == 250
 
 
@@ -261,7 +285,7 @@ def test_second_run_only_fetches_new_messages(app, server, tmp_path):
     server.rooms["channels"][0]["lm"] = "2024-01-09T10:00:00.000Z"
     assert app() == 0
     assert server.history_calls()[first]["oldest"] == "2024-01-03T00:00:00.000Z"
-    assert "2024-01-09-general-R1.json" in exported(tmp_path)
+    assert "2024-01-09-general-R1.jsonl.gz" in exported(tmp_path)
 
 
 def test_unfinished_day_is_exported_again(app, server, tmp_path):
@@ -272,7 +296,7 @@ def test_unfinished_day_is_exported_again(app, server, tmp_path):
     server.messages["R1"].append(make_message("b", "2024-03-10T14:00:00.000Z"))
     server.rooms["channels"][0]["lm"] = "2024-03-10T14:00:00.000Z"
     assert app("-e", "2024-03-10") == 0
-    assert exported(tmp_path)["2024-03-10-general-R1.json"] == ["b", "a"]
+    assert exported(tmp_path)["2024-03-10-general-R1.jsonl.gz"] == ["b", "a"]
 
 
 def test_default_end_excludes_the_current_utc_day(app, server, tmp_path):
@@ -291,9 +315,9 @@ def test_start_date_does_not_change_progress(app, server, tmp_path):
         ],
     )
     assert app("-s", "2024-01-15") == 0
-    assert set(exported(tmp_path)) == {"2024-01-20-general-R1.json"}
+    assert set(exported(tmp_path)) == {"2024-01-20-general-R1.jsonl.gz"}
     assert app() == 0
-    assert "2024-01-02-general-R1.json" in exported(tmp_path)
+    assert "2024-01-02-general-R1.jsonl.gz" in exported(tmp_path)
 
     before = saved_state(tmp_path)["R1"]["lastsaved"]
     assert app("-s", "2024-01-01", "-e", "2024-01-03") == 0
@@ -313,7 +337,7 @@ def test_renamed_room_uses_new_name(app, server, tmp_path):
     server.rooms["channels"][0].update(name="new", lm="2024-01-03T10:00:00.000Z")
     server.messages["R1"].append(make_message("b", "2024-01-03T10:00:00.000Z"))
     assert app() == 0
-    assert "2024-01-03-new-R1.json" in exported(tmp_path)
+    assert "2024-01-03-new-R1.jsonl.gz" in exported(tmp_path)
 
 
 def test_room_that_left_the_list_is_skipped(app, server):
@@ -357,7 +381,7 @@ def test_pickle_state_is_migrated_with_backup(app, server, tmp_path):
         ],
     )
     assert app() == 0
-    assert set(exported(tmp_path)) == {"2024-01-08-general-R1.json"}
+    assert set(exported(tmp_path)) == {"2024-01-08-general-R1.jsonl.gz"}
     assert saved_state(tmp_path)["_meta"]["schema_version"] == eh.STATE_VERSION
     assert (tmp_path / "out" / "state.json.bak").read_bytes() == legacy
 
@@ -452,7 +476,7 @@ def test_one_broken_room_does_not_stop_the_others(app, server, tmp_path, capsys)
         400, {"success": False, "error": "error-room-not-found"}
     )
     assert app() == 1
-    assert set(exported(tmp_path)) == {"2024-01-02-good-OK.json"}
+    assert set(exported(tmp_path)) == {"2024-01-02-good-OK.jsonl.gz"}
     assert saved_state(tmp_path)["BAD"]["lastsaved"] == eh.NULL_DATE.isoformat()
     assert "1 of 2 rooms failed" in capsys.readouterr().err
 
@@ -492,7 +516,10 @@ def test_room_and_exclude_filters(app, server, tmp_path):
         messages = [make_message("a", "2024-01-02T10:00:00.000Z")]
         server.add_room(room_id, name, messages=messages)
     assert app("--room", "team-*", "--room", "3", "--exclude", "team-b") == 0
-    assert set(exported(tmp_path)) == {"2024-01-02-team-a-1.json", "2024-01-02-other-3.json"}
+    assert set(exported(tmp_path)) == {
+        "2024-01-02-team-a-1.jsonl.gz",
+        "2024-01-02-other-3.jsonl.gz",
+    }
 
 
 def test_room_filter_without_match_fails(app, server, capsys):

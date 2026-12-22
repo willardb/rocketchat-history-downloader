@@ -1,4 +1,4 @@
-"""Download raw JSON history for joined Rocket.Chat channels, groups, and direct messages.
+"""Download raw message history for joined Rocket.Chat channels, groups, and direct messages.
 
 See README.md for setup and usage. All dates and day boundaries are in UTC.
 
@@ -11,6 +11,7 @@ import argparse
 import configparser
 import datetime
 import fnmatch
+import gzip
 import io
 import json
 import logging
@@ -109,6 +110,15 @@ def write_atomic(path: str, content: bytes) -> None:
     with open(temp_path, "wb") as f:
         f.write(content)
     os.replace(temp_path, path)
+
+
+def encode_jsonl_gz(messages: list[dict[str, Any]]) -> bytes:
+    """Return messages encoded as gzipped newline-delimited JSON."""
+    lines = "".join(
+        json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for message in messages
+    )
+    return gzip.compress(lines.encode("utf-8"), compresslevel=6, mtime=0)
 
 
 class Config:
@@ -386,14 +396,16 @@ class RocketChatExporter:
             oldest = latest + ONE_MICROSECOND
 
     def _save_messages(self, room_id: str, name: str, messages: list[dict[str, Any]]) -> None:
-        """Write one file for each day that has messages."""
+        """Write one gzipped JSON Lines file for each day that has messages."""
         days: dict[str, list[dict[str, Any]]] = {}
         for message in messages:
             days.setdefault(message["ts"][:10], []).append(message)
         for day, day_messages in days.items():
-            filename = f"{day}-{safe_filename(name)}-{safe_filename(room_id)}.json"
-            content = json.dumps({"success": True, "messages": day_messages})
-            write_atomic(os.path.join(self.config.output_dir, filename), content.encode("utf-8"))
+            filename = f"{day}-{safe_filename(name)}-{safe_filename(room_id)}.jsonl.gz"
+            write_atomic(
+                os.path.join(self.config.output_dir, filename),
+                encode_jsonl_gz(day_messages),
+            )
 
     def _fetch_all(self, method: str, key: str, **params: Any) -> tuple[list[dict[str, Any]], int]:
         """Fetch every page of a list and return the unique items and the page count.
@@ -495,7 +507,7 @@ def parse_date(value: str) -> datetime.datetime:
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Download Rocket.Chat history as one JSON file per room per day."
+        description="Download Rocket.Chat history as one gzipped JSON Lines file per room per day."
     )
     parser.add_argument("configfile", help="location of the configuration file")
     parser.add_argument(

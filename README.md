@@ -1,10 +1,10 @@
 # Rocket.Chat History Downloader
 
-A Python tool that downloads the raw JSON message history of all your joined Rocket.Chat channels, private groups, and direct messages.
+A Python tool that downloads the raw message history of all your joined Rocket.Chat channels, private groups, and direct messages.
 
 **Key Features:**
 
-- Saves one JSON file per room per day
+- Saves one gzipped JSON Lines (`.jsonl.gz`) file per room per day
 - Resumes after an interruption and only downloads new days
 - Filters by date range and by room
 - Retries temporary network errors and rate limits
@@ -152,7 +152,7 @@ The program fetches each room in windows of 1 to 365 days and saves progress aft
 ### Upgrading from an Older Version
 
 - **State file:** The first run converts the old pickle state file to JSON and keeps the original with a `.bak` suffix. Keep your current `history_statefile` value. If you change the name in the config, rename the file too, or the program exports everything again.
-- **Filenames:** New files include the room ID. Existing files keep their names, and exporting an old day again creates a second file.
+- **Filenames and format:** New files include the room ID and use gzipped JSON Lines (`.jsonl.gz`), with one raw message per line. Existing `.json` files keep their names, and exporting an old day again writes a `.jsonl.gz` file alongside it.
 - **Config:** `max_msg_count_per_day` is no longer used. The program always fetches every message.
 
 ## Logging
@@ -163,20 +163,20 @@ The program fetches each room in windows of 1 to 365 days and saves progress aft
 ## Output Format
 
 ```
-YYYY-MM-DD-roomname-roomid.json
+YYYY-MM-DD-roomname-roomid.jsonl.gz
 ```
 
 Example:
 
 ```
-2024-10-01-general-GENERAL.json
-2024-10-01-direct-alice-x7Kq2mPfWb9RtYc4L.json
+2024-10-01-general-GENERAL.jsonl.gz
+2024-10-01-direct-alice-x7Kq2mPfWb9RtYc4L.jsonl.gz
 ```
 
 - Days are UTC days.
 - Characters that are not safe in filenames become `_`.
 - Direct messages use the usernames of the other members.
-- Each file contains `{"success": true, "messages": [...]}` with the raw messages from the API, newest first.
+- Each file is gzip-compressed JSON Lines (UTF-8), containing one raw message object from the API per line, newest first.
 
 ## Troubleshooting
 
