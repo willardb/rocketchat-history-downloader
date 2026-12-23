@@ -137,9 +137,7 @@ class Config:
             ) from e
 
         self.output_dir = self._required("files", "history_output_dir")
-        self.state_file = os.path.join(
-            self.output_dir, self._required("files", "history_statefile")
-        )
+        self.state_file = self._required("files", "history_statefile")
         self.server = self._required("rc-api", "server").rstrip("/")
         self.polite_pause = self._integer("pause_seconds", default=1, minimum=0)
         self.page_size = self._integer("page_size", default=DEFAULT_PAGE_SIZE, minimum=1)

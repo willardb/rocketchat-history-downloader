@@ -138,7 +138,7 @@ def exported(tmp_path):
 
 
 def saved_state(tmp_path):
-    return json.loads((tmp_path / "out" / "state.json").read_text())
+    return json.loads((tmp_path / "state.json").read_text())
 
 
 # Export behavior
@@ -328,7 +328,7 @@ def test_readonly_does_not_write_state(app, server, tmp_path):
     server.add_room("R1", "general", messages=[make_message("a", "2024-01-02T10:00:00.000Z")])
     assert app("-r") == 0
     assert exported(tmp_path)
-    assert not (tmp_path / "out" / "state.json").exists()
+    assert not (tmp_path / "state.json").exists()
 
 
 def test_renamed_room_uses_new_name(app, server, tmp_path):
@@ -369,9 +369,8 @@ def legacy_room(**fields):
 
 
 def test_pickle_state_is_migrated_with_backup(app, server, tmp_path):
-    (tmp_path / "out").mkdir()
     legacy = pickle.dumps({"_meta": {"schema_version": 1.1}, "R1": legacy_room()})
-    (tmp_path / "out" / "state.json").write_bytes(legacy)
+    (tmp_path / "state.json").write_bytes(legacy)
     server.add_room(
         "R1",
         "general",
@@ -383,7 +382,14 @@ def test_pickle_state_is_migrated_with_backup(app, server, tmp_path):
     assert app() == 0
     assert set(exported(tmp_path)) == {"2024-01-08-general-R1.jsonl.gz"}
     assert saved_state(tmp_path)["_meta"]["schema_version"] == eh.STATE_VERSION
-    assert (tmp_path / "out" / "state.json.bak").read_bytes() == legacy
+    assert (tmp_path / "state.json.bak").read_bytes() == legacy
+
+
+def test_state_file_path_is_not_relative_to_output_dir(app, server, tmp_path):
+    server.add_room("R1", "general", messages=[make_message("a", "2024-01-02T10:00:00.000Z")])
+    assert app() == 0
+    assert (tmp_path / "state.json").is_file()
+    assert not (tmp_path / "out" / "state.json").exists()
 
 
 def test_version_1_0_room_types_are_upgraded(tmp_path):
@@ -405,8 +411,7 @@ def test_version_1_0_room_types_are_upgraded(tmp_path):
     ],
 )
 def test_unusable_state_is_rejected_and_kept(app, tmp_path, content):
-    (tmp_path / "out").mkdir()
-    state_file = tmp_path / "out" / "state.json"
+    state_file = tmp_path / "state.json"
     state_file.write_bytes(content)
     assert app() == 1
     assert state_file.read_bytes() == content
