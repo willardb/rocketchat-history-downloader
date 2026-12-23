@@ -4,4 +4,9 @@ url = "https://pypi.org/simple"
 name = "pypi"
 
 [packages]
-rocketchat-api = "*"
+rocketchat-api = "==3.1.0"
+requests = "*"
+
+[dev-packages]
+pytest = "*"
+pytest-cov = "*"

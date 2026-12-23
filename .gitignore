@@ -41,8 +41,10 @@ history-files/*
 
 # state and log files
 *.pkl
+*.pkl.bak
+rocketchat-history-state.json*
 *.log
 
-# pipenv stuff
-Pipfile.lock
+# macOS
+.DS_Store
 
