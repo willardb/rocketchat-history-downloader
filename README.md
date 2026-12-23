@@ -23,7 +23,7 @@ A Python tool that downloads the raw message history of all your joined Rocket.C
 1. **Clone the repository:**
 
    ```bash
-   git clone https://github.com/xEtherealx/rocketchat-history-downloader.git
+   git clone https://github.com/willardb/rocketchat-history-downloader.git
    cd rocketchat-history-downloader
    ```
 
